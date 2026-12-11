@@ -1,0 +1,15 @@
+[Unit]
+Description=Zalo Sniper Multi-Scout Order Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/zalo-sniper
+ExecStart=/opt/zalo-sniper/zalo-sniper -config /opt/zalo-sniper/config.json
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
