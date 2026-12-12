@@ -25,7 +25,7 @@ func main() {
 	if cfg.Worker.UID != "" {
 		for _, s := range cfg.Scouts {
 			if s.UID == cfg.Worker.UID {
-				log.Printf("[WARN] Worker UID (%s) đang trùng Scout UID (%s) - hãy dùng nick riêng cho Worker và Scout để tránh Zalo ngắt phiên!", cfg.Worker.UID, s.ID)
+				log.Printf("[WARN] Worker UID (%s) đang trùng Scout UID (%s) - hãy tách nick riêng khi chạy nhiều Scout!", cfg.Worker.UID, s.ID)
 			}
 		}
 	}
@@ -48,13 +48,18 @@ func main() {
 		log.Fatalf("Khởi động thất bại: %v", err)
 	}
 
-	log.Printf("Hệ thống đã sẵn sàng | Adapter=%s | Mode=%s | Scouts=%d | Concurrency=%d",
-		cfg.AdapterMode, cfg.Mode.String(), len(cfg.Scouts), cfg.WorkerConcurrency)
-	notifier.SendTelegram("🚀 Zalo Sniper đã khởi động (Mode: " + cfg.Mode.String() + ")")
+	listenerCount := len(cfg.Scouts)
+	if listenerCount == 0 {
+		listenerCount = 1
+	}
+
+	log.Printf("Hệ thống Low-Latency đã sẵn sàng | Adapter=%s | Mode=%s | Listeners=%d | Pool=%d | Burst=%dx",
+		cfg.AdapterMode, cfg.Mode.String(), listenerCount, cfg.RawTLSPoolSize, cfg.BurstCount)
+	notifier.SendTelegram("🚀 Zalo Sniper Low-Latency đã khởi động (Mode: " + cfg.Mode.String() + ")")
 
 	<-ctx.Done()
 	log.Println("Đang dừng hệ thống an toàn...")
-	engine.WaitShutdown(4 * time.Second)
+	engine.WaitShutdown(3 * time.Second)
 	notifier.Wait(2 * time.Second)
 	log.Println("Hệ thống đã dừng.")
 }

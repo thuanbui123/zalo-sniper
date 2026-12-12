@@ -24,13 +24,22 @@ func (m RunMode) String() string {
 }
 
 const (
-	DefaultChannelBuffer           = 128
+	DefaultChannelBuffer           = 256
+	DefaultTelemetryBuffer         = 1024
 	DefaultCacheTTL                = 3 * time.Minute
 	DefaultRequestTimeout          = 3 * time.Second
 	MinOrderTextLength             = 12
-	DefaultMinOrderChars           = 10
-	DefaultMinSendIntervalMS       = 1200
-	DefaultWorkerConcurrency       = 2
+	DefaultMinOrderChars           = 8
+	DefaultMinSendIntervalMS       = 500
+	DefaultBurstCount              = 6
+	DefaultRawTLSPoolSize          = 12
+	MinPoolToBurstMultiplier       = 2
+	DefaultBurstWorkerCount        = 16
+	DefaultPoolConnMaxAge          = 30 * time.Second
+	DefaultPoolRotateTick          = 3 * time.Second
+	DefaultDrainReadTimeout        = 4 * time.Second
+	MaxWriteRetries                = 2
+	DefaultWorkerConcurrency       = 1
 	DefaultWorkerKeepAliveSec      = 25
 	DefaultCircuitBreakerThreshold = 3
 	DefaultJanitorInterval         = 30 * time.Second
@@ -77,16 +86,22 @@ type AppConfig struct {
 	TargetThreadID          string          `json:"target_thread_id"`
 	MaxOrdersPerHour        int             `json:"max_orders_per_hour"`
 	MinSendIntervalMS       int             `json:"min_send_interval_ms"`
+	BurstCount              int             `json:"burst_count"`
+	RawTLSPoolSize          int             `json:"raw_tls_pool_size"`
+	PoolConnMaxAgeSec       int             `json:"pool_conn_max_age_sec"`
 	WorkerConcurrency       int             `json:"worker_concurrency"`
 	WorkerKeepAliveSec      int             `json:"worker_keep_alive_sec"`
 	CircuitBreakerThreshold int             `json:"circuit_breaker_threshold"`
 	ReplyPrefix             string          `json:"reply_prefix"`
+	ReplySuffix             string          `json:"reply_suffix"`
 	MinOrderChars           int             `json:"min_order_chars"`
 	AllowRepostSameSender   bool            `json:"allow_repost_same_sender"`
+	Keywords                []string        `json:"keywords"`
 	VehicleKeywords         []string        `json:"vehicle_keywords"`
 	TripKeywords            []string        `json:"trip_keywords"`
 	ExcludeKeywords         []string        `json:"exclude_keywords"`
 	BlockedSenderUIDs       []string        `json:"blocked_sender_uids"`
+	WatchReplyNames         []string        `json:"watch_reply_names"`
 	Worker                  AccountConfig   `json:"worker"`
 	Scouts                  []AccountConfig `json:"scouts"`
 	Notifier                NotifierConfig  `json:"notifier"`
@@ -123,6 +138,18 @@ func LoadConfig(path string) (AppConfig, error) {
 	} else if cfg.MinSendIntervalMS == 0 {
 		cfg.MinSendIntervalMS = DefaultMinSendIntervalMS
 	}
+	if cfg.BurstCount <= 0 {
+		cfg.BurstCount = DefaultBurstCount
+	}
+	if cfg.RawTLSPoolSize <= 0 {
+		cfg.RawTLSPoolSize = DefaultRawTLSPoolSize
+	}
+	if minPool := cfg.BurstCount * MinPoolToBurstMultiplier; cfg.RawTLSPoolSize < minPool {
+		cfg.RawTLSPoolSize = minPool
+	}
+	if cfg.PoolConnMaxAgeSec <= 0 {
+		cfg.PoolConnMaxAgeSec = int(DefaultPoolConnMaxAge / time.Second)
+	}
 	if cfg.WorkerConcurrency <= 0 {
 		cfg.WorkerConcurrency = DefaultWorkerConcurrency
 	}
@@ -131,6 +158,12 @@ func LoadConfig(path string) (AppConfig, error) {
 	}
 	if cfg.CircuitBreakerThreshold <= 0 {
 		cfg.CircuitBreakerThreshold = DefaultCircuitBreakerThreshold
+	}
+	if strings.TrimSpace(cfg.ReplySuffix) == "" {
+		cfg.ReplySuffix = "OK"
+	}
+	if cfg.WatchReplyNames == nil {
+		cfg.WatchReplyNames = []string{"Hoàng Phong Car", "Minh Phạm", "Nguyễn Lợi"}
 	}
 
 	return cfg, nil

@@ -9,118 +9,128 @@ import (
 	"time"
 )
 
-type OrderTrigger struct {
-	Msg            DecodedMessage
-	DetectedAt     time.Time
-	FilterDuration time.Duration
+type telemetryKind uint8
+
+const (
+	teleBlocked telemetryKind = iota + 1
+	teleSent
+	teleError
+	teleReplyTS
+)
+
+type telemetryEvent struct {
+	kind     telemetryKind
+	reason   string
+	order    MatchedOrder
+	reply    WatchedReplyInfo
+	res      SendResult
+	err      error
+	tripped  bool
+	failures int
+	totalUS  int64
+	replyTag string
 }
 
 type SniperEngine struct {
-	cfgMu     sync.RWMutex
-	cfg       AppConfig
-	adapter   ZaloAdapter
-	filter    *OrderFilter
-	safety    *SafetyGuard
-	notifier  *AsyncNotifier
-	triggerCh chan OrderTrigger
-	seenMsgs  sync.Map // key: MsgID -> value: time.Time (expiresAt)
-	scoutWins sync.Map // key: ScoutID -> value: *atomic.Int64
-	workerWG  sync.WaitGroup
+	cfgMu        sync.RWMutex
+	cfg          AppConfig
+	adapter      ZaloAdapter
+	filter       *OrderFilter
+	safety       *SafetyGuard
+	notifier     *AsyncNotifier
+	msgDedup     *LockFreeMsgDedup
+	watchDedup   *LockFreeMsgDedup
+	telemetryCh  chan telemetryEvent
+	scoutWins    sync.Map // key: ScoutID -> value: *atomic.Int64
+	asyncWG      sync.WaitGroup
+	uidNameCache map[string]string
 }
 
 func NewSniperEngine(cfg AppConfig, adapter ZaloAdapter, filter *OrderFilter, safety *SafetyGuard, notifier *AsyncNotifier) *SniperEngine {
 	return &SniperEngine{
-		cfg:       cfg,
-		adapter:   adapter,
-		filter:    filter,
-		safety:    safety,
-		notifier:  notifier,
-		triggerCh: make(chan OrderTrigger, DefaultChannelBuffer),
+		cfg:         cfg,
+		adapter:     adapter,
+		filter:      filter,
+		safety:      safety,
+		notifier:    notifier,
+		msgDedup:    NewLockFreeMsgDedup(DefaultCacheTTL),
+		watchDedup:  NewLockFreeMsgDedup(DefaultCacheTTL),
+		telemetryCh: make(chan telemetryEvent, DefaultTelemetryBuffer),
 	}
 }
 
-// ReloadConfig cập nhật nóng các tham số thực thi của engine (ReplyPrefix, TargetThreadID).
+// ReloadConfig cập nhật nóng tham số phản hồi & burst.
 func (e *SniperEngine) ReloadConfig(cfg AppConfig) {
 	e.cfgMu.Lock()
-	e.cfg.ReplyPrefix = cfg.ReplyPrefix
 	e.cfg.TargetThreadID = cfg.TargetThreadID
+	e.cfg.ReplySuffix = cfg.ReplySuffix
+	e.cfg.BurstCount = cfg.BurstCount
 	e.cfgMu.Unlock()
 }
 
-func (e *SniperEngine) getSendTarget() (threadID string, replyPrefix string) {
+func (e *SniperEngine) getSendParams() (replySuffix string, burstCount int) {
 	e.cfgMu.RLock()
-	threadID = e.cfg.TargetThreadID
-	replyPrefix = e.cfg.ReplyPrefix
+	replySuffix = e.cfg.ReplySuffix
+	burstCount = e.cfg.BurstCount
 	e.cfgMu.RUnlock()
-	return threadID, replyPrefix
+	if replySuffix == "" {
+		replySuffix = "OK"
+	}
+	if burstCount <= 0 {
+		burstCount = DefaultBurstCount
+	}
+	return replySuffix, burstCount
 }
 
 func (e *SniperEngine) Start(ctx context.Context) error {
 	e.cfgMu.RLock()
 	workerAcc := e.cfg.Worker
+	targetThreadID := e.cfg.TargetThreadID
+	poolSize := e.cfg.RawTLSPoolSize
+	connMaxAge := time.Duration(e.cfg.PoolConnMaxAgeSec) * time.Second
 	scouts := append([]AccountConfig(nil), e.cfg.Scouts...)
-	concurrency := e.cfg.WorkerConcurrency
 	e.cfgMu.RUnlock()
 
-	if concurrency <= 0 {
-		concurrency = DefaultWorkerConcurrency
-	}
-
-	// Đăng nhập sẵn Worker trước khi mở Scout
-	if err := e.adapter.InitWorker(ctx, workerAcc); err != nil {
+	if err := e.adapter.InitWorker(ctx, workerAcc, targetThreadID, poolSize, connMaxAge); err != nil {
 		return err
 	}
 
-	for i := 0; i < concurrency; i++ {
-		e.workerWG.Add(1)
-		go e.runWorker(ctx)
+	if z, ok := e.adapter.(*ZcaGoAdapter); ok {
+		e.uidNameCache = z.NameCacheMap()
+	} else if m, ok := e.adapter.(*MockAdapter); ok {
+		e.uidNameCache = m.uidNames
 	}
 
-	go e.janitorLoop(ctx)
+	// Goroutine riêng chuyên lo log, Telegram và Webhook (tuyệt đối tách khỏi luồng nóng)
+	e.asyncWG.Add(1)
+	go e.asyncTelemetryLoop(ctx)
 
-	for _, scoutAcc := range scouts {
-		acc := scoutAcc
-		go e.runScoutWithBackoff(ctx, acc)
+	// Mặc định 1 tài khoản: dùng chính Worker vừa nghe WS vừa bắn burst.
+	// Nếu có khai báo Scouts, chạy thêm các Scout để A/B test.
+	if len(scouts) == 0 {
+		go e.runListenerWithBackoff(ctx, workerAcc)
+	} else {
+		for _, scoutAcc := range scouts {
+			acc := scoutAcc
+			go e.runListenerWithBackoff(ctx, acc)
+		}
 	}
 	return nil
 }
 
-// WaitShutdown đợi các worker hoàn tất tác vụ đang gửi dở trong thời gian tối đa timeout.
 func (e *SniperEngine) WaitShutdown(timeout time.Duration) {
 	done := make(chan struct{})
 	go func() {
-		e.workerWG.Wait()
+		e.asyncWG.Wait()
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(timeout):
-		log.Println("[Engine] Hết thời gian chờ Worker dừng gọn")
 	}
 }
 
-func (e *SniperEngine) janitorLoop(ctx context.Context) {
-	ticker := time.NewTicker(DefaultJanitorInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			e.seenMsgs.Range(func(key, value any) bool {
-				expiresAt := value.(time.Time)
-				if !now.Before(expiresAt) {
-					e.seenMsgs.CompareAndDelete(key, value)
-				}
-				return true
-			})
-			e.filter.Cleanup(now)
-		}
-	}
-}
-
-func (e *SniperEngine) runScoutWithBackoff(ctx context.Context, acc AccountConfig) {
+func (e *SniperEngine) runListenerWithBackoff(ctx context.Context, acc AccountConfig) {
 	backoff := InitialBackoff
 
 	for {
@@ -129,7 +139,7 @@ func (e *SniperEngine) runScoutWithBackoff(ctx context.Context, acc AccountConfi
 			return
 		default:
 			start := time.Now()
-			err := e.adapter.Listen(ctx, acc, e.handleDecodedMessage)
+			err := e.adapter.ListenRaw(ctx, acc, e.handleRawGroupEvent)
 			if ctx.Err() != nil {
 				return
 			}
@@ -138,135 +148,192 @@ func (e *SniperEngine) runScoutWithBackoff(ctx context.Context, acc AccountConfi
 				backoff = InitialBackoff
 			}
 
-			msg := fmt.Sprintf("[Scout %s] Mất kết nối (%v). Kết nối lại sau ~%v...", acc.ID, err, backoff)
+			msg := fmt.Sprintf("[Listener %s] Mất kết nối (%v). Kết nối lại sau ~%v...", acc.ID, err, backoff)
 			log.Println(msg)
 			e.notifier.SendTelegram("⚠️ " + msg)
 
 			if !sleepWithJitter(ctx, backoff) {
 				return
 			}
-
 			backoff = nextBackoff(backoff)
 		}
 	}
 }
 
-func (e *SniperEngine) handleDecodedMessage(msg DecodedMessage) {
-	detectedAt := time.Now()
-
-	// VÒNG 1 (O(1)): Loại nhanh trước khi chạm vào sync.Map dedup
-	if e.filter.QuickReject(msg) {
-		return
-	}
-
-	// Dedup MsgID NGAY LẬP TỨC để Scout đến sau bị loại trong vài nanosecond
-	if !e.claimMsgID(msg.MsgID, detectedAt) {
-		return
-	}
-
-	filterStart := time.Now()
-	matched := e.filter.Match(msg)
-	filterDur := time.Since(filterStart)
+// handleRawGroupEvent là LUỒNG NÓNG (Hot Path):
+// Zero json.Unmarshal, Zero sync.Map, Zero Mutex, Zero log/fmt/I/O trước khi gọi conn.Write().
+func (e *SniperEngine) handleRawGroupEvent(ev RawGroupEvent) {
+	tFilter := time.Now()
+	order, matched := e.filter.MatchRaw(ev.RawJSON, e.uidNameCache)
 	if !matched {
+		// Không khớp đơn đặt: kiểm tra xem có phải tin trả lời từ các nick đối thủ/cần theo dõi không
+		if reply, ok := e.filter.MatchWatchedReply(ev.RawJSON, e.uidNameCache); ok {
+			if e.watchDedup.Claim(reply.MsgID, time.Now().UnixNano()) {
+				e.pushTelemetry(telemetryEvent{
+					kind:  teleReplyTS,
+					reply: reply,
+				})
+			}
+		}
 		return
 	}
+	filterUS := time.Since(tFilter).Microseconds()
 
-	select {
-	case e.triggerCh <- OrderTrigger{
-		Msg:            msg,
-		DetectedAt:     detectedAt,
-		FilterDuration: filterDur,
-	}:
-	default:
-		log.Printf("[WARN] Channel đầy, bỏ qua MsgID=%s", msg.MsgID)
+	tDedup := time.Now()
+	if !e.msgDedup.Claim(order.MsgID, tDedup.UnixNano()) {
+		return
 	}
-}
-
-func (e *SniperEngine) claimMsgID(msgID string, now time.Time) bool {
-	if msgID == "" {
-		return true
-	}
-	expiresAt := now.Add(DefaultCacheTTL)
-	val, loaded := e.seenMsgs.LoadOrStore(msgID, expiresAt)
-	if !loaded {
-		return true
-	}
-	prevExp := val.(time.Time)
-	if !now.Before(prevExp) {
-		return e.seenMsgs.CompareAndSwap(msgID, val, expiresAt)
-	}
-	return false
-}
-
-func (e *SniperEngine) runWorker(ctx context.Context) {
-	defer e.workerWG.Done()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case trigger := <-e.triggerCh:
-			e.processTrigger(ctx, trigger)
-		}
-	}
-}
-
-func (e *SniperEngine) processTrigger(ctx context.Context, trigger OrderTrigger) {
-	targetThreadID, replyPrefix := e.getSendTarget()
-	replyText := replyPrefix + trigger.Msg.Content
 
 	allowed, reason, slotID := e.safety.ReserveSend()
+	dedupUS := time.Since(tDedup).Microseconds()
+
+	order.ScoutID = ev.ScoutID
+	order.DecodeUS = ev.DecodeUS
+	order.FilterUS = filterUS
+	order.DedupUS = dedupUS
+	order.DetectedAt = ev.DetectedAt
+
+	replySuffix, burstCount := e.getSendParams()
+	tagPreview := replySuffix
+	if order.DName != "" {
+		tagPreview = "@" + order.DName + " " + replySuffix
+	}
+
 	if !allowed {
-		log.Printf("[%s] Scout=%s | MsgID=%s | FilterUS=%d | WouldSend=%q",
-			reason, trigger.Msg.ScoutID, trigger.Msg.MsgID, trigger.FilterDuration.Microseconds(), replyText)
+		e.pushTelemetry(telemetryEvent{
+			kind:     teleBlocked,
+			reason:   reason,
+			order:    order,
+			replyTag: tagPreview,
+			totalUS:  time.Since(ev.DetectedAt).Microseconds(),
+		})
 		return
 	}
 
-	sendCtx, cancel := context.WithTimeout(ctx, DefaultRequestTimeout)
-	defer cancel()
-
-	// Bắn 1 lần duy nhất, không retry để tránh nhận đúp đơn
-	sendStart := time.Now()
-	res, err := e.adapter.SendMessage(sendCtx, targetThreadID, replyText)
-	sendRTT := time.Since(sendStart)
-	localLatency := time.Since(trigger.DetectedAt)
+	// Bắn ngay lập tức qua RawTLSPool (không hop goroutine, không chờ HTTP response)
+	res, err := e.adapter.SendQuoteBurst(order, replySuffix, burstCount)
+	totalUS := time.Since(ev.DetectedAt).Microseconds()
 
 	if err != nil {
 		e.safety.RollbackReservation(slotID)
 		tripped, failures := e.safety.RecordFailure()
-
-		errMsg := fmt.Sprintf("[Worker] Lỗi gửi MsgID=%s (failures=%d): %v", trigger.Msg.MsgID, failures, err)
-		log.Println(errMsg)
-		e.notifier.SendTelegram("❌ " + errMsg)
-
-		if tripped {
-			cbMsg := fmt.Sprintf("🚨 CIRCUIT BREAKER: Gửi lỗi %d lần liên tiếp, đã tự chuyển về DRY_RUN!", failures)
-			log.Println(cbMsg)
-			e.notifier.SendTelegram(cbMsg)
-		}
+		e.pushTelemetry(telemetryEvent{
+			kind:     teleError,
+			order:    order,
+			res:      res,
+			err:      err,
+			tripped:  tripped,
+			failures: failures,
+			totalUS:  totalUS,
+			replyTag: tagPreview,
+		})
 		return
 	}
 
 	e.safety.RecordSuccess()
-	e.recordScoutWin(trigger.Msg.ScoutID)
-
-	deltaMS := res.ServerTS - trigger.Msg.ServerTS
-	summary := fmt.Sprintf("[SENT] Scout=%s | MsgID=%s | Filter=%dµs | SendRTT=%v | Local=%v | Delta=%dms | Text=%q",
-		trigger.Msg.ScoutID, res.SentMsgID, trigger.FilterDuration.Microseconds(), sendRTT, localLatency, deltaMS, replyText)
-
-	log.Println(summary)
-	e.notifier.SendTelegram("✅ " + summary)
-	e.notifier.PushWebhook(map[string]any{
-		"event":         "order_sent",
-		"scout_id":      trigger.Msg.ScoutID,
-		"order_msg_id":  trigger.Msg.MsgID,
-		"sent_msg_id":   res.SentMsgID,
-		"filter_us":     trigger.FilterDuration.Microseconds(),
-		"send_rtt_ms":   sendRTT.Milliseconds(),
-		"local_ms":      localLatency.Milliseconds(),
-		"server_delta":  deltaMS,
-		"reply_text":    replyText,
-		"timestamp":     time.Now().UnixMilli(),
+	e.recordScoutWin(order.ScoutID)
+	e.pushTelemetry(telemetryEvent{
+		kind:     teleSent,
+		order:    order,
+		res:      res,
+		totalUS:  totalUS,
+		replyTag: tagPreview,
 	})
+}
+
+func (e *SniperEngine) pushTelemetry(ev telemetryEvent) {
+	select {
+	case e.telemetryCh <- ev:
+	default:
+	}
+}
+
+func (e *SniperEngine) asyncTelemetryLoop(ctx context.Context) {
+	defer e.asyncWG.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			for {
+				select {
+				case ev := <-e.telemetryCh:
+					e.handleTelemetryEvent(ev)
+				default:
+					return
+				}
+			}
+		case ev := <-e.telemetryCh:
+			e.handleTelemetryEvent(ev)
+		}
+	}
+}
+
+func (e *SniperEngine) handleTelemetryEvent(ev telemetryEvent) {
+	switch ev.kind {
+	case teleBlocked:
+		log.Printf("[ORIG_TS] MsgID=%s | From=%q | ts=%s | Content=%q",
+			ev.order.MsgID, ev.order.DName, ev.order.TSRaw, ev.order.Content)
+		log.Printf("[%s] Scout=%s | MsgID=%s | OrigTS=%s | Decode=%dµs | Filter=%dµs | Dedup=%dµs | Total=%dµs | WouldQuote=%q | Orig=%q",
+			ev.reason, ev.order.ScoutID, ev.order.MsgID, ev.order.TSRaw,
+			ev.order.DecodeUS, ev.order.FilterUS, ev.order.DedupUS, ev.totalUS,
+			ev.replyTag, ev.order.Content)
+
+	case teleError:
+		log.Printf("[ORIG_TS] MsgID=%s | From=%q | ts=%s | Content=%q",
+			ev.order.MsgID, ev.order.DName, ev.order.TSRaw, ev.order.Content)
+		errMsg := fmt.Sprintf("[Worker] Lỗi QuoteBurst MsgID=%s | OrigTS=%s (failures=%d | Build=%dµs | Write1=%dµs): %v",
+			ev.order.MsgID, ev.order.TSRaw, ev.failures, ev.res.BuildUS, ev.res.Write1US, ev.err)
+		log.Println(errMsg)
+		e.notifier.SendTelegram("❌ " + errMsg)
+		if ev.tripped {
+			cbMsg := fmt.Sprintf("🚨 CIRCUIT BREAKER: Lỗi %d lần liên tiếp, đã tự chuyển về DRY_RUN!", ev.failures)
+			log.Println(cbMsg)
+			e.notifier.SendTelegram(cbMsg)
+		}
+
+	case teleSent:
+		var deltaMS int64
+		if ev.order.ServerTS > 0 {
+			deltaMS = ev.res.ServerTS - ev.order.ServerTS
+		}
+		log.Printf("[ORIG_TS] MsgID=%s | From=%q | ts=%s | Content=%q",
+			ev.order.MsgID, ev.order.DName, ev.order.TSRaw, ev.order.Content)
+		summary := fmt.Sprintf(
+			"[SENT] Scout=%s | MsgID=%s | OrigTS=%s | CliID=%s | Reply=%q | Burst=%dx | Decode=%dµs | Filter=%dµs | Dedup=%dµs | Build=%dµs | Write1=%dµs | BurstWrite=%dµs | TotalInternal=%dµs | Delta=%dms",
+			ev.order.ScoutID, ev.order.MsgID, ev.order.TSRaw, ev.res.SentMsgID, ev.replyTag, ev.res.BurstSent,
+			ev.order.DecodeUS, ev.order.FilterUS, ev.order.DedupUS,
+			ev.res.BuildUS, ev.res.Write1US, ev.res.BurstUS, ev.totalUS, deltaMS,
+		)
+		log.Println(summary)
+		e.notifier.SendTelegram("✅ " + summary)
+		e.notifier.PushWebhook(map[string]any{
+			"event":          "order_quoted",
+			"scout_id":       ev.order.ScoutID,
+			"order_msg_id":   ev.order.MsgID,
+			"orig_ts":        ev.order.TSRaw,
+			"cli_msg_id":     ev.res.SentMsgID,
+			"reply_text":     ev.replyTag,
+			"burst_sent":     ev.res.BurstSent,
+			"decode_us":      ev.order.DecodeUS,
+			"filter_us":      ev.order.FilterUS,
+			"dedup_us":       ev.order.DedupUS,
+			"build_us":       ev.res.BuildUS,
+			"write1_us":      ev.res.Write1US,
+			"burst_us":       ev.res.BurstUS,
+			"total_internal": ev.totalUS,
+			"server_delta":   deltaMS,
+			"timestamp":      time.Now().UnixMilli(),
+		})
+
+	case teleReplyTS:
+		if ev.reply.HasQuote && ev.reply.QuoteTS > 0 {
+			deltaMS := ev.reply.ServerTS - ev.reply.QuoteTS
+			log.Printf("[REPLY_TS] Name=%q | ts=%s | OrigTS=%s | Delta=%dms | MsgID=%s | QuoteMsgID=%s | Content=%q",
+				ev.reply.SenderName, ev.reply.TSRaw, ev.reply.QuoteTSRaw, deltaMS, ev.reply.MsgID, ev.reply.QuoteMsgID, ev.reply.Content)
+		} else {
+			log.Printf("[REPLY_TS] Name=%q | ts=%s | MsgID=%s | Content=%q",
+				ev.reply.SenderName, ev.reply.TSRaw, ev.reply.MsgID, ev.reply.Content)
+		}
+	}
 }
 
 func (e *SniperEngine) recordScoutWin(scoutID string) {

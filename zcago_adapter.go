@@ -6,29 +6,35 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
-	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/amrakk/zcago"
-	"github.com/amrakk/zcago/api"
 	"github.com/amrakk/zcago/model"
+	"github.com/amrakk/zcago/session"
 )
 
-// ZcaGoAdapter kết nối trực tiếp tới Zalo Web thông qua github.com/amrakk/zcago.
+// ZcaGoAdapter chỉ dùng zcago lúc khởi động để lấy session (Cookies, IMEI, zpw_enk),
+// nạp cache map[uid]name lên RAM, sau đó toàn bộ luồng nóng dùng RawWSListener + RawQuoteSender.
 type ZcaGoAdapter struct {
-	workerMu     sync.RWMutex
-	workerAcc    AccountConfig
-	workerAPI    zcago.API
-	reloginMu    sync.Mutex
-	reloginCh    chan struct{}
-	maintainOnce sync.Once
+	mu             sync.RWMutex
+	workerAcc      AccountConfig
+	workerSC       session.Context
+	targetThreadID string
+	poolSize       int
+	connMaxAge     time.Duration
+	workerListened atomic.Bool
+
+	sender       atomic.Pointer[RawQuoteSender]
+	uidNameCache atomic.Pointer[map[string]string]
 }
 
 func NewZcaGoAdapter() *ZcaGoAdapter {
-	return &ZcaGoAdapter{
-		reloginCh: make(chan struct{}, 1),
-	}
+	empty := make(map[string]string)
+	z := &ZcaGoAdapter{}
+	z.uidNameCache.Store(&empty)
+	return z
 }
 
 func buildCredentials(acc AccountConfig) zcago.Credentials {
@@ -40,227 +46,176 @@ func buildCredentials(acc AccountConfig) zcago.Credentials {
 	return zcago.NewCredentials(acc.IMEI, cookieUnion, acc.UserAgent, nil)
 }
 
-func (z *ZcaGoAdapter) loginWorker(ctx context.Context, acc AccountConfig) (zcago.API, error) {
+func (z *ZcaGoAdapter) InitWorker(ctx context.Context, acc AccountConfig, targetThreadID string, poolSize int, connMaxAge time.Duration) error {
+	if poolSize <= 0 {
+		poolSize = DefaultRawTLSPoolSize
+	}
+	if connMaxAge <= 0 {
+		connMaxAge = DefaultPoolConnMaxAge
+	}
+
 	zalo := zcago.NewZalo()
 	a, err := zalo.Login(ctx, buildCredentials(acc))
 	if err != nil {
-		return nil, fmt.Errorf("đăng nhập Worker %s thất bại: %w", acc.ID, err)
+		return fmt.Errorf("đăng nhập tài khoản %s thất bại: %w", acc.ID, err)
 	}
-	z.workerMu.Lock()
+
+	sc, err := a.GetContext()
+	if err != nil {
+		return fmt.Errorf("lấy session context thất bại: %w", err)
+	}
+
+	z.preloadUIDNames(ctx, a, targetThreadID)
+
+	sender, err := NewRawQuoteSender(ctx, sc, poolSize, connMaxAge)
+	if err != nil {
+		return fmt.Errorf("khởi tạo RawTLSPool thất bại: %w", err)
+	}
+
+	z.mu.Lock()
 	z.workerAcc = acc
-	z.workerAPI = a
-	z.workerMu.Unlock()
-	return a, nil
-}
-
-func (z *ZcaGoAdapter) getWorkerAPI() zcago.API {
-	z.workerMu.RLock()
-	defer z.workerMu.RUnlock()
-	return z.workerAPI
-}
-
-func (z *ZcaGoAdapter) InitWorker(ctx context.Context, acc AccountConfig) error {
-	if _, err := z.loginWorker(ctx, acc); err != nil {
-		return err
+	z.workerSC = sc
+	z.targetThreadID = targetThreadID
+	z.poolSize = poolSize
+	z.connMaxAge = connMaxAge
+	z.mu.Unlock()
+	if oldSender := z.sender.Swap(sender); oldSender != nil {
+		oldSender.Close()
 	}
-	log.Printf("[ZcaGo] Worker %s đăng nhập thành công", acc.ID)
 
-	z.maintainOnce.Do(func() {
-		go z.maintainWorkerLoop(ctx)
-	})
+	log.Printf("[ZcaGo] Phiên %s đã sẵn sàng | RawTLSPool=%d kết nối | ConnMaxAge=%v | Cache=%d tên",
+		acc.ID, poolSize, connMaxAge, len(*z.uidNameCache.Load()))
 	return nil
 }
 
-// maintainWorkerLoop giữ phiên WebSocket của Worker luôn ấm và tự động đăng nhập lại khi mất phiên.
-func (z *ZcaGoAdapter) maintainWorkerLoop(ctx context.Context) {
-	backoff := InitialBackoff
+func (z *ZcaGoAdapter) preloadUIDNames(ctx context.Context, a zcago.API, targetThreadID string) {
+	names := make(map[string]string, 2048)
 
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-
-		a := z.getWorkerAPI()
-		if a == nil {
-			if err := z.reloginWorker(ctx); err != nil {
-				log.Printf("[ZcaGo] Worker re-login thất bại: %v", err)
-				if !sleepWithJitter(ctx, backoff) {
-					return
-				}
-				backoff = nextBackoff(backoff)
-				continue
-			}
-			backoff = InitialBackoff
-			a = z.getWorkerAPI()
-		}
-
-		ln := a.Listener()
-		start := time.Now()
-		if err := ln.Start(ctx, false); err != nil {
-			log.Printf("[ZcaGo] Worker keep-alive WebSocket lỗi: %v", err)
-			if !sleepWithJitter(ctx, backoff) {
-				return
-			}
-			backoff = nextBackoff(backoff)
-			_ = z.reloginWorker(ctx)
-			continue
-		}
-
-		log.Printf("[ZcaGo] Worker WebSocket keep-alive đã sẵn sàng")
-		var drainErr error
-	drainLoop:
-		for {
-			select {
-			case <-ctx.Done():
-				ln.Stop()
-				return
-			case <-z.reloginCh:
-				drainErr = fmt.Errorf("nhận tín hiệu làm mới phiên Worker")
-				break drainLoop
-			case closeInfo, ok := <-ln.Closed():
-				if !ok {
-					drainErr = fmt.Errorf("kênh Closed Worker đã đóng")
-				} else {
-					drainErr = fmt.Errorf("WebSocket Worker đóng (%d: %s)", closeInfo.Code, closeInfo.Reason)
-				}
-				break drainLoop
-			case _, ok := <-ln.Message():
-				if !ok {
-					drainErr = fmt.Errorf("kênh WebSocket Worker đã đóng")
-					break drainLoop
-				}
-			}
-		}
-		ln.Stop()
-
-		if drainErr != nil && ctx.Err() == nil {
-			log.Printf("[ZcaGo] Worker mất kết nối (%v), đang khôi phục...", drainErr)
-		}
-
-		if time.Since(start) > time.Minute {
-			backoff = InitialBackoff
-		}
-		if !sleepWithJitter(ctx, backoff) {
-			return
-		}
-		backoff = nextBackoff(backoff)
-		_ = z.reloginWorker(ctx)
-	}
-}
-
-func (z *ZcaGoAdapter) reloginWorker(ctx context.Context) error {
-	z.reloginMu.Lock()
-	defer z.reloginMu.Unlock()
-
-	z.workerMu.RLock()
-	acc := z.workerAcc
-	z.workerMu.RUnlock()
-
-	loginCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	loadCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	if _, err := z.loginWorker(loginCtx, acc); err != nil {
+	if friends, err := a.GetAllFriends(loadCtx, model.OffsetPaginationOptions{Count: 20000, Page: 1}); err == nil && friends != nil {
+		for _, u := range *friends {
+			name := u.DisplayName
+			if name == "" {
+				name = u.ZaloName
+			}
+			if u.UserId != "" && name != "" {
+				names[u.UserId] = name
+			}
+		}
+	}
+
+	if targetThreadID != "" {
+		if gi, err := a.GetGroupInfo(loadCtx, targetThreadID); err == nil && gi != nil {
+			if info, ok := gi.GridInfoMap[targetThreadID]; ok {
+				for _, m := range info.CurrentMembers {
+					name := m.DName
+					if name == "" {
+						name = m.ZaloName
+					}
+					if m.ID != "" && name != "" {
+						names[m.ID] = name
+					}
+				}
+			}
+		}
+	}
+
+	if sc, err := a.GetContext(); err == nil {
+		ownUID := sc.UID()
+		if ownName := names[ownUID]; ownName != "" {
+			names["0"] = ownName
+		} else if accInfo, err := a.GetAccountInfo(loadCtx); err == nil && accInfo != nil {
+			ownName := accInfo.Profile.DisplayName
+			if ownName == "" {
+				ownName = accInfo.Profile.ZaloName
+			}
+			if ownName != "" {
+				if ownUID != "" {
+					names[ownUID] = ownName
+				}
+				names["0"] = ownName
+			}
+		}
+	}
+
+	z.uidNameCache.Store(&names)
+}
+
+func (z *ZcaGoAdapter) ListenRaw(ctx context.Context, acc AccountConfig, onRawEvent func(RawGroupEvent)) error {
+	z.mu.RLock()
+	workerAcc := z.workerAcc
+	workerSC := z.workerSC
+	targetThreadID := z.targetThreadID
+	poolSize := z.poolSize
+	connMaxAge := z.connMaxAge
+	z.mu.RUnlock()
+
+	var sc session.Context
+	isWorkerAccount := acc.ID == workerAcc.ID || (acc.UID != "" && acc.UID == workerAcc.UID)
+
+	if isWorkerAccount && workerSC != nil && !z.workerListened.Swap(true) {
+		// Lần kết nối đầu tiên ở chế độ 1 tài khoản: dùng lại session vừa login
+		sc = workerSC
+	} else if isWorkerAccount {
+		// Reconnect của chế độ 1 tài khoản: login lại để làm mới cả WS lẫn RawTLSPool
+		if err := z.InitWorker(ctx, acc, targetThreadID, poolSize, connMaxAge); err != nil {
+			return err
+		}
+		z.mu.RLock()
+		sc = z.workerSC
+		z.mu.RUnlock()
+	} else {
+		// Chế độ A/B nhiều Scout: mỗi Scout login 1 lần để lấy WS URL & Cookie
+		zalo := zcago.NewZalo()
+		a, err := zalo.Login(ctx, buildCredentials(acc))
+		if err != nil {
+			return fmt.Errorf("đăng nhập Scout %s thất bại: %w", acc.ID, err)
+		}
+		var ctxErr error
+		sc, ctxErr = a.GetContext()
+		if ctxErr != nil {
+			return fmt.Errorf("lấy session context Scout %s thất bại: %w", acc.ID, ctxErr)
+		}
+	}
+
+	wsListener, err := NewRawWSListener(acc.ID, sc)
+	if err != nil {
 		return err
 	}
-	log.Printf("[ZcaGo] Worker %s đã làm mới phiên thành công", acc.ID)
-	return nil
+	log.Printf("[RawWS] %s đang kết nối WebSocket (zero-unmarshal mode)...", acc.ID)
+	return wsListener.Run(ctx, onRawEvent)
 }
 
-func (z *ZcaGoAdapter) triggerWorkerRelogin() {
-	select {
-	case z.reloginCh <- struct{}{}:
-	default:
+func (z *ZcaGoAdapter) SendQuoteBurst(order MatchedOrder, replySuffix string, burstCount int) (SendResult, error) {
+	sender := z.sender.Load()
+	if sender == nil {
+		return SendResult{}, fmt.Errorf("RawQuoteSender chưa sẵn sàng")
 	}
+	return sender.SendQuoteBurst(order, replySuffix, burstCount)
 }
 
-func (z *ZcaGoAdapter) Listen(ctx context.Context, acc AccountConfig, onMessage func(DecodedMessage)) error {
-	zalo := zcago.NewZalo()
-	a, err := zalo.Login(ctx, buildCredentials(acc))
-	if err != nil {
-		return fmt.Errorf("đăng nhập Scout %s thất bại: %w", acc.ID, err)
+func (z *ZcaGoAdapter) LookupUserName(uid string) string {
+	m := z.uidNameCache.Load()
+	if m == nil {
+		return ""
 	}
-
-	ln := a.Listener()
-	if err := ln.Start(ctx, true); err != nil {
-		return fmt.Errorf("khởi động WebSocket Scout %s thất bại: %w", acc.ID, err)
-	}
-	defer ln.Stop()
-	log.Printf("[ZcaGo] Scout %s đã kết nối WebSocket thành công", acc.ID)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case closeInfo, ok := <-ln.Closed():
-			if !ok {
-				return fmt.Errorf("kênh Closed của Scout %s đã đóng", acc.ID)
-			}
-			return fmt.Errorf("WebSocket Scout %s đã đóng (%d: %s)", acc.ID, closeInfo.Code, closeInfo.Reason)
-		case m, ok := <-ln.Message():
-			if !ok {
-				return fmt.Errorf("kênh tin nhắn WebSocket của Scout %s đã đóng", acc.ID)
-			}
-
-			gm, isGroup := m.(model.GroupMessage)
-			if !isGroup {
-				continue
-			}
-
-			// Chỉ nhận tin nhắn văn bản thuần để tránh gửi nhầm nội dung struct/media
-			if gm.Data.Content.String == nil || *gm.Data.Content.String == "" {
-				continue
-			}
-			content := *gm.Data.Content.String
-
-			serverTS, parseErr := strconv.ParseInt(gm.Data.TS, 10, 64)
-			if parseErr != nil || serverTS <= 0 {
-				serverTS = time.Now().UnixMilli()
-			}
-
-			onMessage(DecodedMessage{
-				ScoutID:   acc.ID,
-				ThreadID:  gm.ThreadID(),
-				MsgID:     gm.Data.MsgID,
-				SenderUID: gm.Data.UIDFrom,
-				ServerTS:  serverTS,
-				Content:   content,
-				HasQuote:  gm.Data.Quote != nil,
-			})
-		}
-	}
+	return (*m)[uid]
 }
 
-func (z *ZcaGoAdapter) SendMessage(ctx context.Context, threadID string, text string) (SendResult, error) {
-	a := z.getWorkerAPI()
-	if a == nil {
-		return SendResult{}, fmt.Errorf("Worker chưa được đăng nhập")
+func (z *ZcaGoAdapter) NameCacheMap() map[string]string {
+	m := z.uidNameCache.Load()
+	if m == nil {
+		return nil
 	}
-
-	msg := api.MessageContent{Msg: text}
-	resp, err := a.SendMessage(ctx, threadID, model.ThreadTypeGroup, msg)
-	if err != nil {
-		if ctx.Err() == nil {
-			z.triggerWorkerRelogin()
-		}
-		return SendResult{}, err
-	}
-
-	sentMsgID := ""
-	if resp != nil && resp.Message != nil {
-		sentMsgID = resp.Message.MsgID
-	}
-
-	return SendResult{
-		SentMsgID: sentMsgID,
-		ServerTS:  time.Now().UnixMilli(),
-	}, nil
+	return *m
 }
 
 func sleepWithJitter(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return true
 	}
-	// Jitter ±20% tránh nhiều nick reconnect trùng một thời điểm
 	jitterRange := int64(d / 5)
 	if jitterRange > 0 {
 		d = d - time.Duration(jitterRange) + time.Duration(rand.Int63n(2*jitterRange))
